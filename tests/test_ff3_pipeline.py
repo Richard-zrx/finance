@@ -54,7 +54,29 @@ class TestFF3Pipeline(unittest.TestCase):
         self.assertAlmostEqual(s.speedup_vs_ols, 2.0)
         self.assertAlmostEqual(s.speedup_vs_rlm, 2.5)
 
+    def test_prepare_summary_for_plot_order(self) -> None:
+        df = pd.DataFrame(
+            [
+                {"method": "sketch_rlm", "rho": 0.3},
+                {"method": "rlm", "rho": 0.0},
+                {"method": "sketch_rlm", "rho": 0.1},
+                {"method": "ols", "rho": 0.0},
+            ]
+        )
+        out = fp._prepare_summary_for_plot(df)
+        pairs = list(zip(out["method"].tolist(), out["rho"].tolist()))
+        self.assertEqual(
+            pairs,
+            [("ols", 0.0), ("rlm", 0.0), ("sketch_rlm", 0.1), ("sketch_rlm", 0.3)],
+        )
+
+    def test_compute_zoom_limits_with_min_padding(self) -> None:
+        vals = pd.Series([0.38, 0.3802, 0.3801])
+        low, high = fp._compute_zoom_limits(vals, min_padding=0.001, pad_ratio=0.15)
+        self.assertLess(low, vals.min())
+        self.assertGreater(high, vals.max())
+        self.assertGreaterEqual(high - low, 0.002)
+
 
 if __name__ == "__main__":
     unittest.main()
-

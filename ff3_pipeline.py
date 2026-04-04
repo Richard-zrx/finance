@@ -25,6 +25,11 @@ except Exception:  # pragma: no cover
     plt = None  # type: ignore
 
 try:
+    import matplotlib.font_manager as mpl_font_manager  # type: ignore
+except Exception:  # pragma: no cover
+    mpl_font_manager = None  # type: ignore
+
+try:
     import statsmodels.api as sm  # type: ignore
 except Exception:  # pragma: no cover
     sm = None  # type: ignore
@@ -40,6 +45,7 @@ WEB_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
+_HAS_CJK_FONT: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -563,6 +569,281 @@ def _read_summary_by_method(experiment_out_dir: Path, method: str, rho: float) -
     return pd.read_csv(path)
 
 
+def _round_rho(x: float) -> float:
+    return float(round(float(x), 6))
+
+
+def _method_sort_key(method: str, rho: float) -> tuple[int, float]:
+    if method == "ols":
+        return (0, 0.0)
+    if method == "rlm":
+        return (1, 0.0)
+    if method == "sketch_rlm":
+        return (2, _round_rho(rho))
+    return (9, _round_rho(rho))
+
+
+def _prepare_summary_for_plot(summary_df: pd.DataFrame) -> pd.DataFrame:
+    if summary_df.empty:
+        return summary_df.copy()
+    work = summary_df.copy()
+    work["rho"] = work["rho"].astype(float)
+    work["method"] = work["method"].astype(str)
+    work["_sort"] = work.apply(lambda r: _method_sort_key(str(r["method"]), float(r["rho"])), axis=1)
+    work = work.sort_values("_sort").drop(columns=["_sort"]).reset_index(drop=True)
+    return work
+
+
+def _configure_plot_fonts() -> bool:
+    global _HAS_CJK_FONT
+    if _HAS_CJK_FONT is not None:
+        return _HAS_CJK_FONT
+
+    if plt is None or mpl_font_manager is None:
+        _HAS_CJK_FONT = False
+        return False
+
+    candidates = [
+        "Microsoft YaHei",
+        "SimHei",
+        "Noto Sans CJK SC",
+        "PingFang SC",
+        "WenQuanYi Zen Hei",
+    ]
+    available = {f.name for f in mpl_font_manager.fontManager.ttflist}
+    for name in candidates:
+        if name in available:
+            plt.rcParams["font.family"] = "sans-serif"
+            plt.rcParams["font.sans-serif"] = [name, "DejaVu Sans"]
+            plt.rcParams["axes.unicode_minus"] = False
+            _HAS_CJK_FONT = True
+            return True
+
+    plt.rcParams["font.family"] = "sans-serif"
+    plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+    _HAS_CJK_FONT = False
+    return False
+
+
+def _plot_label(method: str, rho: float) -> str:
+    if method == "ols":
+        return "OLS"
+    if method == "rlm":
+        return "RLM (Huber)"
+    if method == "sketch_rlm":
+        return f"Sketch rho={rho:.1f}"
+    return f"{method} ({rho:.1f})"
+
+
+def _plot_color(method: str) -> str:
+    if method == "ols":
+        return "#4C78A8"  # blue
+    if method == "rlm":
+        return "#9E9E9E"  # neutral gray
+    if method == "sketch_rlm":
+        return "#54A24B"  # green
+    return "#777777"
+
+
+def _compute_zoom_limits(
+    values: pd.Series,
+    min_padding: float,
+    pad_ratio: float = 0.15,
+) -> tuple[float, float]:
+    vals = values.astype(float)
+    vmin = float(vals.min())
+    vmax = float(vals.max())
+    span = vmax - vmin
+    pad = max(min_padding, span * pad_ratio)
+    low = vmin - pad
+    high = vmax + pad
+    if low == high:
+        high = low + min_padding
+    return low, high
+
+
+def save_speed_comparison_plot(summary_df: pd.DataFrame, out_path: Path) -> Path | None:
+    if plt is None or summary_df.empty:
+        return None
+
+    has_cjk = _configure_plot_fonts()
+    work = _prepare_summary_for_plot(summary_df)
+    labels = [_plot_label(str(r["method"]), float(r["rho"])) for _, r in work.iterrows()]
+    colors = [_plot_color(str(r["method"])) for _, r in work.iterrows()]
+    x = np.arange(len(work))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(11, 6))
+    bars = ax.bar(x, work["total_seconds"].astype(float), color=colors)
+    ax.set_title("速度对比（总运行时间）" if has_cjk else "Speed Comparison (Total Runtime)")
+    ax.set_xlabel("方法" if has_cjk else "Method")
+    ax.set_ylabel("总耗时（秒）" if has_cjk else "Total Runtime (seconds)")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=20, ha="right")
+    ax.grid(axis="y", alpha=0.25)
+
+    for i, (bar, row) in enumerate(zip(bars, work.itertuples(index=False))):
+        height = float(bar.get_height())
+        ax.text(i, height, f"{height:.2f}s", ha="center", va="bottom", fontsize=9)
+        sp = float(getattr(row, "speedup_vs_rlm"))
+        if math.isfinite(sp):
+            ax.text(i, height * 0.9, f"x{sp:.2f} vs RLM", ha="center", va="top", fontsize=8)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+    return out_path
+
+
+def save_effect_full_zoom_plot(summary_df: pd.DataFrame, out_path: Path) -> Path | None:
+    if plt is None or summary_df.empty:
+        return None
+
+    has_cjk = _configure_plot_fonts()
+    work = _prepare_summary_for_plot(summary_df)
+    labels = [_plot_label(str(r["method"]), float(r["rho"])) for _, r in work.iterrows()]
+    colors = [_plot_color(str(r["method"])) for _, r in work.iterrows()]
+    x = np.arange(len(work))
+
+    rlm_rows = work[work["method"] == "rlm"]
+    rlm_r2 = float(rlm_rows.iloc[0]["mean_test_r2"]) if not rlm_rows.empty else float("nan")
+    rlm_mse = float(rlm_rows.iloc[0]["mean_test_mse"]) if not rlm_rows.empty else float("nan")
+
+    r2_zoom_low, r2_zoom_high = _compute_zoom_limits(work["mean_test_r2"], min_padding=0.001, pad_ratio=0.15)
+    mse_zoom_low, mse_zoom_high = _compute_zoom_limits(work["mean_test_mse"], min_padding=0.003, pad_ratio=0.15)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, axes = plt.subplots(2, 2, figsize=(15, 9))
+    ax_r2_full, ax_r2_zoom = axes[0, 0], axes[0, 1]
+    ax_mse_full, ax_mse_zoom = axes[1, 0], axes[1, 1]
+
+    # Full scale
+    ax_r2_full.bar(x, work["mean_test_r2"].astype(float), color=colors)
+    ax_r2_full.set_title("测试集 R²（全尺度）" if has_cjk else "Test R² (Full Scale)")
+    ax_r2_full.set_ylabel("Mean Test R²")
+    ax_r2_full.set_ylim(bottom=0.0)
+    ax_r2_full.set_xticks(x)
+    ax_r2_full.set_xticklabels(labels, rotation=20, ha="right")
+    ax_r2_full.grid(axis="y", alpha=0.25)
+
+    ax_mse_full.bar(x, work["mean_test_mse"].astype(float), color=colors)
+    ax_mse_full.set_title("测试集 MSE（全尺度）" if has_cjk else "Test MSE (Full Scale)")
+    ax_mse_full.set_ylabel("Mean Test MSE")
+    ax_mse_full.set_ylim(bottom=0.0)
+    ax_mse_full.set_xticks(x)
+    ax_mse_full.set_xticklabels(labels, rotation=20, ha="right")
+    ax_mse_full.grid(axis="y", alpha=0.25)
+
+    # Zoom scale
+    ax_r2_zoom.bar(x, work["mean_test_r2"].astype(float), color=colors)
+    ax_r2_zoom.set_title("测试集 R²（放大）" if has_cjk else "Test R² (Zoomed)")
+    ax_r2_zoom.set_ylabel("Mean Test R²")
+    ax_r2_zoom.set_ylim(r2_zoom_low, r2_zoom_high)
+    ax_r2_zoom.set_xticks(x)
+    ax_r2_zoom.set_xticklabels(labels, rotation=20, ha="right")
+    ax_r2_zoom.grid(axis="y", alpha=0.25)
+    if math.isfinite(rlm_r2):
+        ax_r2_zoom.axhline(
+            rlm_r2,
+            color="#555555",
+            linestyle="--",
+            linewidth=1.2,
+            label="RLM基准" if has_cjk else "RLM reference",
+        )
+        ax_r2_zoom.legend(loc="best")
+
+    ax_mse_zoom.bar(x, work["mean_test_mse"].astype(float), color=colors)
+    ax_mse_zoom.set_title("测试集 MSE（放大）" if has_cjk else "Test MSE (Zoomed)")
+    ax_mse_zoom.set_ylabel("Mean Test MSE")
+    ax_mse_zoom.set_ylim(mse_zoom_low, mse_zoom_high)
+    ax_mse_zoom.set_xticks(x)
+    ax_mse_zoom.set_xticklabels(labels, rotation=20, ha="right")
+    ax_mse_zoom.grid(axis="y", alpha=0.25)
+    if math.isfinite(rlm_mse):
+        ax_mse_zoom.axhline(
+            rlm_mse,
+            color="#555555",
+            linestyle="--",
+            linewidth=1.2,
+            label="RLM基准" if has_cjk else "RLM reference",
+        )
+        ax_mse_zoom.legend(loc="best")
+
+    for ax, col, fmt in [
+        (ax_r2_full, "mean_test_r2", "{:.4f}"),
+        (ax_r2_zoom, "mean_test_r2", "{:.4f}"),
+        (ax_mse_full, "mean_test_mse", "{:.4f}"),
+        (ax_mse_zoom, "mean_test_mse", "{:.4f}"),
+    ]:
+        for i, v in enumerate(work[col].astype(float)):
+            ax.text(i, v, fmt.format(v), ha="center", va="bottom", fontsize=8)
+
+    fig.suptitle("效果对比：全尺度 + 放大视图" if has_cjk else "Effect Comparison: Full Scale + Zoom", fontsize=14)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+    return out_path
+
+
+def save_effect_delta_vs_rlm_plot(summary_df: pd.DataFrame, out_path: Path) -> Path | None:
+    if plt is None or summary_df.empty:
+        return None
+
+    has_cjk = _configure_plot_fonts()
+    work = _prepare_summary_for_plot(summary_df)
+    rlm_rows = work[work["method"] == "rlm"]
+    if rlm_rows.empty:
+        return None
+
+    rlm_r2 = float(rlm_rows.iloc[0]["mean_test_r2"])
+    rlm_mse = float(rlm_rows.iloc[0]["mean_test_mse"])
+    work = work.copy()
+    work["delta_r2_vs_rlm"] = work["mean_test_r2"].astype(float) - rlm_r2
+    work["delta_mse_vs_rlm"] = work["mean_test_mse"].astype(float) - rlm_mse
+
+    labels = [_plot_label(str(r["method"]), float(r["rho"])) for _, r in work.iterrows()]
+    colors = [_plot_color(str(r["method"])) for _, r in work.iterrows()]
+    x = np.arange(len(work))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5))
+
+    ax1.bar(x, work["delta_r2_vs_rlm"].astype(float), color=colors)
+    ax1.axhline(0.0, color="black", linewidth=1.0)
+    ax1.set_title("ΔR² 相对 RLM（method - RLM）" if has_cjk else "ΔR² vs RLM (method - RLM)")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(labels, rotation=20, ha="right")
+    ax1.grid(axis="y", alpha=0.25)
+
+    ax2.bar(x, work["delta_mse_vs_rlm"].astype(float), color=colors)
+    ax2.axhline(0.0, color="black", linewidth=1.0)
+    ax2.set_title("ΔMSE 相对 RLM（method - RLM）" if has_cjk else "ΔMSE vs RLM (method - RLM)")
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(labels, rotation=20, ha="right")
+    ax2.grid(axis="y", alpha=0.25)
+
+    max_abs_r2 = max(abs(float(work["delta_r2_vs_rlm"].min())), abs(float(work["delta_r2_vs_rlm"].max())))
+    max_abs_mse = max(abs(float(work["delta_mse_vs_rlm"].min())), abs(float(work["delta_mse_vs_rlm"].max())))
+    pad_r2 = max(0.0005, max_abs_r2 * 0.15)
+    pad_mse = max(0.0015, max_abs_mse * 0.15)
+    ax1.set_ylim(-(max_abs_r2 + pad_r2), max_abs_r2 + pad_r2)
+    ax2.set_ylim(-(max_abs_mse + pad_mse), max_abs_mse + pad_mse)
+
+    for i, v in enumerate(work["delta_r2_vs_rlm"].astype(float)):
+        va = "bottom" if v >= 0 else "top"
+        ax1.text(i, v, f"{v:+.4f}", ha="center", va=va, fontsize=8)
+    for i, v in enumerate(work["delta_mse_vs_rlm"].astype(float)):
+        va = "bottom" if v >= 0 else "top"
+        ax2.text(i, v, f"{v:+.4f}", ha="center", va=va, fontsize=8)
+
+    fig.suptitle("效果差值图（基准：RLM）" if has_cjk else "Effect Delta Plot (Baseline: RLM)", fontsize=14)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+    return out_path
+
+
 def save_tradeoff_plot(summary_df: pd.DataFrame, out_path: Path) -> Path | None:
     if plt is None:
         return None
@@ -802,12 +1083,31 @@ def _run_all_cmd(args: argparse.Namespace) -> int:
     summary_path = out_dir / "all_methods_summary.csv"
     summary_df.to_csv(summary_path, index=False)
 
+    speed_v2_path = out_dir / "speed_comparison_v2.png"
+    effect_full_zoom_path = out_dir / "effect_comparison_full_zoom.png"
+    effect_delta_path = out_dir / "effect_delta_vs_rlm.png"
+    speed_chart = save_speed_comparison_plot(summary_df, speed_v2_path)
+    effect_full_zoom_chart = save_effect_full_zoom_plot(summary_df, effect_full_zoom_path)
+    effect_delta_chart = save_effect_delta_vs_rlm_plot(summary_df, effect_delta_path)
+
     tradeoff_path = out_dir / "tradeoff_speed_error.png"
     chart = save_tradeoff_plot(summary_df, tradeoff_path)
 
     print("\nAll methods summary")
     print(summary_df.to_string(index=False, float_format=lambda x: f"{x:,.6f}"))
     print(f"\nSaved summary: {summary_path}")
+    if speed_chart is not None:
+        print(f"Saved speed comparison: {speed_chart}")
+    else:
+        print("Speed comparison chart was not created (matplotlib missing or insufficient data).")
+    if effect_full_zoom_chart is not None:
+        print(f"Saved effect full+zoom: {effect_full_zoom_chart}")
+    else:
+        print("Effect full+zoom chart was not created (matplotlib missing or insufficient data).")
+    if effect_delta_chart is not None:
+        print(f"Saved effect delta vs RLM: {effect_delta_chart}")
+    else:
+        print("Effect delta chart was not created (matplotlib missing or RLM row unavailable).")
     if chart is not None:
         print(f"Saved tradeoff plot: {chart}")
     else:
