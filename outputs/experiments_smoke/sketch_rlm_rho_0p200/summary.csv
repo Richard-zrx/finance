@@ -1,0 +1,2 @@
+method,rho,mean_test_r2,median_test_r2,mean_test_mse,total_seconds,speedup_vs_ols,speedup_vs_rlm
+sketch_rlm,0.2,0.3819867507446539,0.3943834312511158,5.212012766203996,0.1624907999999996,,

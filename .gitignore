@@ -1,0 +1,11 @@
+﻿__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Large raw cache (can be rebuilt)
+outputs/data/raw_prices.parquet
+outputs/data/raw_prices.csv
+
+# Optional local scratch
+tmp_smoke/
