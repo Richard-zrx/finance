@@ -853,7 +853,7 @@ def save_speed_comparison_plot(summary_df: pd.DataFrame, out_path: Path) -> Path
     if plt is None or summary_df.empty:
         return None
 
-    has_cjk = _configure_plot_fonts()
+    _configure_plot_fonts()
     work = _prepare_summary_for_plot(summary_df)
     labels = [_plot_label(str(r["method"]), float(r["rho"])) for _, r in work.iterrows()]
     colors = [_plot_color(str(r["method"])) for _, r in work.iterrows()]
@@ -862,9 +862,9 @@ def save_speed_comparison_plot(summary_df: pd.DataFrame, out_path: Path) -> Path
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig, ax = plt.subplots(figsize=(11, 6))
     bars = ax.bar(x, work["total_seconds"].astype(float), color=colors)
-    ax.set_title("速度对比（总运行时间）" if has_cjk else "Speed Comparison (Total Runtime)")
-    ax.set_xlabel("方法" if has_cjk else "Method")
-    ax.set_ylabel("总耗时（秒）" if has_cjk else "Total Runtime (seconds)")
+    ax.set_title("Speed Comparison (Total Runtime)")
+    ax.set_xlabel("Method")
+    ax.set_ylabel("Total Runtime (seconds)")
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=20, ha="right")
     ax.grid(axis="y", alpha=0.25)
@@ -886,7 +886,7 @@ def save_effect_full_zoom_plot(summary_df: pd.DataFrame, out_path: Path) -> Path
     if plt is None or summary_df.empty:
         return None
 
-    has_cjk = _configure_plot_fonts()
+    _configure_plot_fonts()
     work = _prepare_summary_for_plot(summary_df)
     labels = [_plot_label(str(r["method"]), float(r["rho"])) for _, r in work.iterrows()]
     colors = [_plot_color(str(r["method"])) for _, r in work.iterrows()]
@@ -906,7 +906,7 @@ def save_effect_full_zoom_plot(summary_df: pd.DataFrame, out_path: Path) -> Path
 
     # Full scale
     ax_r2_full.bar(x, work["mean_test_r2"].astype(float), color=colors)
-    ax_r2_full.set_title("测试集 R²（全尺度）" if has_cjk else "Test R² (Full Scale)")
+    ax_r2_full.set_title("Test R² (Full Scale)")
     ax_r2_full.set_ylabel("Mean Test R²")
     ax_r2_full.set_ylim(bottom=0.0)
     ax_r2_full.set_xticks(x)
@@ -914,7 +914,7 @@ def save_effect_full_zoom_plot(summary_df: pd.DataFrame, out_path: Path) -> Path
     ax_r2_full.grid(axis="y", alpha=0.25)
 
     ax_mse_full.bar(x, work["mean_test_mse"].astype(float), color=colors)
-    ax_mse_full.set_title("测试集 MSE（全尺度）" if has_cjk else "Test MSE (Full Scale)")
+    ax_mse_full.set_title("Test MSE (Full Scale)")
     ax_mse_full.set_ylabel("Mean Test MSE")
     ax_mse_full.set_ylim(bottom=0.0)
     ax_mse_full.set_xticks(x)
@@ -923,7 +923,7 @@ def save_effect_full_zoom_plot(summary_df: pd.DataFrame, out_path: Path) -> Path
 
     # Zoom scale
     ax_r2_zoom.bar(x, work["mean_test_r2"].astype(float), color=colors)
-    ax_r2_zoom.set_title("测试集 R²（放大）" if has_cjk else "Test R² (Zoomed)")
+    ax_r2_zoom.set_title("Test R² (Zoomed)")
     ax_r2_zoom.set_ylabel("Mean Test R²")
     ax_r2_zoom.set_ylim(r2_zoom_low, r2_zoom_high)
     ax_r2_zoom.set_xticks(x)
@@ -935,12 +935,12 @@ def save_effect_full_zoom_plot(summary_df: pd.DataFrame, out_path: Path) -> Path
             color="#555555",
             linestyle="--",
             linewidth=1.2,
-            label="RLM基准" if has_cjk else "RLM reference",
+            label="RLM reference",
         )
         ax_r2_zoom.legend(loc="best")
 
     ax_mse_zoom.bar(x, work["mean_test_mse"].astype(float), color=colors)
-    ax_mse_zoom.set_title("测试集 MSE（放大）" if has_cjk else "Test MSE (Zoomed)")
+    ax_mse_zoom.set_title("Test MSE (Zoomed)")
     ax_mse_zoom.set_ylabel("Mean Test MSE")
     ax_mse_zoom.set_ylim(mse_zoom_low, mse_zoom_high)
     ax_mse_zoom.set_xticks(x)
@@ -952,7 +952,7 @@ def save_effect_full_zoom_plot(summary_df: pd.DataFrame, out_path: Path) -> Path
             color="#555555",
             linestyle="--",
             linewidth=1.2,
-            label="RLM基准" if has_cjk else "RLM reference",
+            label="RLM reference",
         )
         ax_mse_zoom.legend(loc="best")
 
@@ -965,7 +965,7 @@ def save_effect_full_zoom_plot(summary_df: pd.DataFrame, out_path: Path) -> Path
         for i, v in enumerate(work[col].astype(float)):
             ax.text(i, v, fmt.format(v), ha="center", va="bottom", fontsize=8)
 
-    fig.suptitle("效果对比：全尺度 + 放大视图" if has_cjk else "Effect Comparison: Full Scale + Zoom", fontsize=14)
+    fig.suptitle("Effect Comparison: Full Scale + Zoom", fontsize=14)
     fig.tight_layout()
     fig.savefig(out_path, dpi=180)
     plt.close(fig)
@@ -976,7 +976,7 @@ def save_effect_delta_vs_rlm_plot(summary_df: pd.DataFrame, out_path: Path) -> P
     if plt is None or summary_df.empty:
         return None
 
-    has_cjk = _configure_plot_fonts()
+    _configure_plot_fonts()
     work = _prepare_summary_for_plot(summary_df)
     rlm_rows = work[work["method"] == "rlm"]
     if rlm_rows.empty:
@@ -997,14 +997,14 @@ def save_effect_delta_vs_rlm_plot(summary_df: pd.DataFrame, out_path: Path) -> P
 
     ax1.bar(x, work["delta_r2_vs_rlm"].astype(float), color=colors)
     ax1.axhline(0.0, color="black", linewidth=1.0)
-    ax1.set_title("ΔR² 相对 RLM（method - RLM）" if has_cjk else "ΔR² vs RLM (method - RLM)")
+    ax1.set_title("ΔR² vs RLM (method - RLM)")
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, rotation=20, ha="right")
     ax1.grid(axis="y", alpha=0.25)
 
     ax2.bar(x, work["delta_mse_vs_rlm"].astype(float), color=colors)
     ax2.axhline(0.0, color="black", linewidth=1.0)
-    ax2.set_title("ΔMSE 相对 RLM（method - RLM）" if has_cjk else "ΔMSE vs RLM (method - RLM)")
+    ax2.set_title("ΔMSE vs RLM (method - RLM)")
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, rotation=20, ha="right")
     ax2.grid(axis="y", alpha=0.25)
@@ -1023,7 +1023,7 @@ def save_effect_delta_vs_rlm_plot(summary_df: pd.DataFrame, out_path: Path) -> P
         va = "bottom" if v >= 0 else "top"
         ax2.text(i, v, f"{v:+.4f}", ha="center", va=va, fontsize=8)
 
-    fig.suptitle("效果差值图（基准：RLM）" if has_cjk else "Effect Delta Plot (Baseline: RLM)", fontsize=14)
+    fig.suptitle("Effect Delta Plot (Baseline: RLM)", fontsize=14)
     fig.tight_layout()
     fig.savefig(out_path, dpi=180)
     plt.close(fig)
