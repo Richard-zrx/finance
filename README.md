@@ -1,3 +1,3 @@
 ﻿# finance
 
-Fama-French 3-factor baseline + robust + sketching experiments on US equities.
+Fama-French 3-factor baseline + robust + M-sketch/Huber experiments on US equities.

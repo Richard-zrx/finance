@@ -76,7 +76,7 @@ FF3 三因子模型
 
 1000 只历史存在时间最长的股票
 
-标准 OLS (不能用huber m-estimator), Robust Regression (用huber m-estimator，但是慢）, Sketching-accelerated （能用huber m-estimator）的比较
+标准 OLS、Robust Regression（Huber m-estimator）以及基于 M-sketch 的 Huber sketch objective 的比较
 
 **3.2 不在本期范围内的内容**
 
@@ -174,9 +174,9 @@ theta_i = \[alpha_i, beta\_{i,M}, beta\_{i,S}, beta\_{i,H}\]
 
 **5.2 sketching 问题定义**
 
-引入一个 Sketching 矩阵 S_i ∈ R^{m_i x T_i}，其中 m_i \<\< T_i，将原问题压缩为：
+引入一个 Sketching 矩阵 S_i ∈ R^{m_i x T_i}，其中 m_i \<\< T_i。对于 Huber 型 M-estimator，压缩后不再直接做普通的 sketched least squares，而是在 sketch 空间最小化加权 Huber 目标：
 
-hat(theta)\_i^{sketch} = argmin_theta \|\|S_i X_i theta - S_i y_i\|\|\_2^2
+hat(theta)\_i^{sketch} = argmin_theta \sum_j w_j H((S_i X_i theta - S_i y_i)_j)
 
 目标是：
 
@@ -228,9 +228,9 @@ baseline 采用标准最小二乘回归。
 
 原始 OLS 需要在全部 T_i 个时间点上做拟合
 
-Sketching 通过构造更小的压缩样本，把问题缩小到 m_i 个“等价近似样本”上
+Sketching 通过构造多层 bucket 化的压缩表示，把原始回归残差映射到更小的 sketch 空间中
 
-在更小的问题上求解回归参数
+在更小的 sketch 问题上求解 Huber 型回归参数
 
 详见 https://www.cs.cmu.edu/afs/cs/user/dwoodruf/www/cw15.pdf
 

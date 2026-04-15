@@ -15,6 +15,10 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 try:
+    from scipy import optimize as scipy_optimize  # type: ignore
+except Exception:  # pragma: no cover
+    scipy_optimize = None  # type: ignore
+try:
     import yfinance as yf
 except Exception:  # pragma: no cover
     yf = None  # type: ignore
@@ -78,6 +82,26 @@ class ExperimentSummary:
     total_seconds: float
     speedup_vs_ols: float
     speedup_vs_rlm: float
+
+
+@dataclass(frozen=True)
+class MSketchConfig:
+    rho: float
+    target_rows: int
+    branching_b: int
+    levels: int
+    buckets_per_level: int
+    beta: float
+    huber_tau: float
+    repetitions: int
+
+
+@dataclass(frozen=True)
+class MSketchMapping:
+    config: MSketchConfig
+    levels: np.ndarray
+    buckets: np.ndarray
+    signs: np.ndarray
 
 
 def canonicalize_ticker(ticker: str) -> str:
@@ -371,8 +395,164 @@ def _fit_rlm_params(X: np.ndarray, y: np.ndarray) -> np.ndarray:
     return np.asarray(res.params, dtype=float)
 
 
-def _method_id(method: str, rho: float) -> str:
+def _normalize_method_name(method: str) -> str:
     if method == "sketch_rlm":
+        return "m_sketch_huber"
+    return method
+
+
+def _is_parameterized_sketch_method(method: str) -> bool:
+    return _normalize_method_name(method) == "m_sketch_huber"
+
+
+def _estimate_huber_tau(X: np.ndarray, y: np.ndarray, init_params: np.ndarray) -> float:
+    residual = y - (X @ init_params)
+    center = float(np.median(residual))
+    mad = float(np.median(np.abs(residual - center)))
+    robust_scale = 1.4826 * mad
+    std_scale = float(np.std(residual))
+    tau = max(1e-3, robust_scale, std_scale * 0.25)
+    if not math.isfinite(tau):
+        return 1.0
+    return tau
+
+
+def _resolve_m_sketch_config(
+    n_train: int,
+    rho: float,
+    X: np.ndarray,
+    y: np.ndarray,
+    init_params: np.ndarray,
+) -> MSketchConfig:
+    target_rows = max(8, int(math.floor(rho * n_train)))
+    target_rows = min(max(target_rows, X.shape[1]), max(X.shape[1], n_train))
+    branching_b = 2
+    compression = max(1.0, n_train / max(1.0, float(target_rows)))
+    levels = int(math.floor(math.log(compression, branching_b))) + 1
+    levels = max(1, min(levels, 6))
+    buckets_per_level = max(1, int(math.ceil(target_rows / levels)))
+    h_max = levels - 1
+    beta = 1.0 if h_max <= 0 else (branching_b - (branching_b ** (-h_max))) / (branching_b - 1.0)
+    tau = _estimate_huber_tau(X, y, init_params)
+    return MSketchConfig(
+        rho=float(rho),
+        target_rows=int(target_rows),
+        branching_b=branching_b,
+        levels=levels,
+        buckets_per_level=buckets_per_level,
+        beta=float(beta),
+        huber_tau=float(tau),
+        repetitions=3,
+    )
+
+
+def _build_m_sketch(n_train: int, config: MSketchConfig, seed: int, ticker: str) -> MSketchMapping:
+    rng = np.random.default_rng(_ticker_seed(seed, ticker))
+    level_ids = np.arange(config.levels, dtype=int)
+    level_probs = 1.0 / (config.beta * (config.branching_b ** level_ids))
+    level_probs = level_probs / float(level_probs.sum())
+    levels = rng.choice(level_ids, size=n_train, replace=True, p=level_probs)
+    buckets = rng.integers(0, config.buckets_per_level, size=n_train, endpoint=False)
+    signs = rng.choice(np.array([-1.0, 1.0], dtype=float), size=n_train, replace=True)
+    return MSketchMapping(
+        config=config,
+        levels=np.asarray(levels, dtype=int),
+        buckets=np.asarray(buckets, dtype=int),
+        signs=np.asarray(signs, dtype=float),
+    )
+
+
+def _apply_m_sketch(X: np.ndarray, y: np.ndarray, mapping: MSketchMapping) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    total_rows = mapping.config.levels * mapping.config.buckets_per_level
+    row_ids = (mapping.levels * mapping.config.buckets_per_level) + mapping.buckets
+    signed_X = mapping.signs[:, None] * X
+    signed_y = mapping.signs * y
+    sketch_X = np.zeros((total_rows, X.shape[1]), dtype=float)
+    sketch_y = np.zeros(total_rows, dtype=float)
+    np.add.at(sketch_X, row_ids, signed_X)
+    np.add.at(sketch_y, row_ids, signed_y)
+
+    level_weights = mapping.config.beta * (
+        mapping.config.branching_b ** np.arange(mapping.config.levels, dtype=float)
+    )
+    sketch_weights = np.repeat(level_weights, mapping.config.buckets_per_level)
+    active_rows = np.unique(row_ids)
+    return sketch_X[active_rows], sketch_y[active_rows], sketch_weights[active_rows]
+
+
+def _huber_loss_and_grad(
+    params: np.ndarray,
+    sketch_X: np.ndarray,
+    sketch_y: np.ndarray,
+    sketch_weights: np.ndarray,
+    tau: float,
+) -> tuple[float, np.ndarray]:
+    residual = sketch_X @ params - sketch_y
+    abs_residual = np.abs(residual)
+    quadratic = abs_residual <= tau
+    per_row_loss = np.where(
+        quadratic,
+        0.5 * (residual**2) / tau,
+        abs_residual - (0.5 * tau),
+    )
+    per_row_grad = np.where(quadratic, residual / tau, np.sign(residual))
+    weighted_loss = sketch_weights * per_row_loss
+    grad = sketch_X.T @ (sketch_weights * per_row_grad)
+    return float(np.sum(weighted_loss)), np.asarray(grad, dtype=float)
+
+
+def _fit_m_sketch_huber_params(X: np.ndarray, y: np.ndarray, rho: float, seed: int, ticker: str) -> np.ndarray:
+    if scipy_optimize is None:
+        raise RuntimeError("scipy is required for m_sketch_huber. Install scipy and retry.")
+
+    init_params = _fit_ols_params(X, y)
+    config = _resolve_m_sketch_config(len(y), rho=rho, X=X, y=y, init_params=init_params)
+    best_params: np.ndarray | None = None
+    best_loss = float("inf")
+    last_error = "optimization failed"
+
+    for rep in range(config.repetitions):
+        rep_seed = seed + (rep * 1009)
+        rep_ticker = f"{ticker}#{rep}"
+        mapping = _build_m_sketch(len(y), config=config, seed=rep_seed, ticker=rep_ticker)
+        sketch_X, sketch_y, sketch_weights = _apply_m_sketch(X, y, mapping)
+        if sketch_X.shape[0] < X.shape[1]:
+            raise RuntimeError(
+                "m_sketch_huber produced too few active sketch rows. Increase rho or sketch buckets."
+            )
+
+        def _objective(params: np.ndarray) -> float:
+            loss, _ = _huber_loss_and_grad(params, sketch_X, sketch_y, sketch_weights, config.huber_tau)
+            return loss
+
+        def _gradient(params: np.ndarray) -> np.ndarray:
+            _, grad = _huber_loss_and_grad(params, sketch_X, sketch_y, sketch_weights, config.huber_tau)
+            return grad
+
+        result = scipy_optimize.minimize(
+            fun=_objective,
+            x0=init_params,
+            jac=_gradient,
+            method="L-BFGS-B",
+        )
+        if not result.success and not np.all(np.isfinite(result.x)):
+            last_error = result.message if isinstance(result.message, str) else str(result.message)
+            continue
+
+        params = np.asarray(result.x, dtype=float)
+        loss = _objective(params)
+        if math.isfinite(loss) and loss < best_loss:
+            best_loss = loss
+            best_params = params
+
+    if best_params is None:
+        raise RuntimeError(f"m_sketch_huber optimizer failed: {last_error}")
+    return best_params
+
+
+def _method_id(method: str, rho: float) -> str:
+    method = _normalize_method_name(method)
+    if _is_parameterized_sketch_method(method):
         return f"{method}_rho_{rho:.3f}".replace(".", "p")
     return method
 
@@ -397,6 +577,7 @@ def _fit_one_ticker(
     rho: float,
     seed: int,
 ) -> ExperimentRow | None:
+    method = _normalize_method_name(method)
     train, test = split_time_ordered(aligned, train_frac=0.8)
     if train.empty or test.empty:
         return None
@@ -414,9 +595,8 @@ def _fit_one_ticker(
         params = _fit_ols_params(X_train, y_train)
     elif method == "rlm":
         params = _fit_rlm_params(X_train, y_train)
-    elif method == "sketch_rlm":
-        idx = _sketch_indices(len(train), rho=rho, seed=seed, ticker=ticker)
-        params = _fit_rlm_params(X_train[idx], y_train[idx])
+    elif method == "m_sketch_huber":
+        params = _fit_m_sketch_huber_params(X_train, y_train, rho=rho, seed=seed, ticker=ticker)
     else:
         raise ValueError(f"Unknown method: {method}")
     fit_seconds = float(time.perf_counter() - start_t)
@@ -508,7 +688,10 @@ def run_experiment(
     seed: int = 42,
     resume: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    method = _normalize_method_name(method)
     effective_rho = float(rho if method == "sketch_rlm" else 0.0)
+    if _is_parameterized_sketch_method(method):
+        effective_rho = float(rho)
     mid = _method_id(method, effective_rho)
     method_dir = out_dir / mid
     results_path = method_dir / "results.csv"
@@ -574,11 +757,12 @@ def _round_rho(x: float) -> float:
 
 
 def _method_sort_key(method: str, rho: float) -> tuple[int, float]:
+    method = _normalize_method_name(method)
     if method == "ols":
         return (0, 0.0)
     if method == "rlm":
         return (1, 0.0)
-    if method == "sketch_rlm":
+    if method == "m_sketch_huber":
         return (2, _round_rho(rho))
     return (9, _round_rho(rho))
 
@@ -627,21 +811,23 @@ def _configure_plot_fonts() -> bool:
 
 
 def _plot_label(method: str, rho: float) -> str:
+    method = _normalize_method_name(method)
     if method == "ols":
         return "OLS"
     if method == "rlm":
         return "RLM (Huber)"
-    if method == "sketch_rlm":
-        return f"Sketch rho={rho:.1f}"
+    if method == "m_sketch_huber":
+        return f"M-Sketch rho={rho:.1f}"
     return f"{method} ({rho:.1f})"
 
 
 def _plot_color(method: str) -> str:
+    method = _normalize_method_name(method)
     if method == "ols":
         return "#4C78A8"  # blue
     if method == "rlm":
         return "#9E9E9E"  # neutral gray
-    if method == "sketch_rlm":
+    if method == "m_sketch_huber":
         return "#54A24B"  # green
     return "#777777"
 
@@ -869,7 +1055,11 @@ def save_tradeoff_plot(summary_df: pd.DataFrame, out_path: Path) -> Path | None:
     axes[0].scatter(work["speedup"], work["delta_r2"], alpha=0.85)
     axes[1].scatter(work["speedup"], work["delta_mse"], alpha=0.85)
     for _, r in work.iterrows():
-        label = f"{r['method']}({r['rho']})" if r["method"] == "sketch_rlm" else str(r["method"])
+        label = (
+            f"{r['method']}({r['rho']})"
+            if _is_parameterized_sketch_method(str(r["method"]))
+            else str(r["method"])
+        )
         axes[0].annotate(label, (r["speedup"], r["delta_r2"]))
         axes[1].annotate(label, (r["speedup"], r["delta_mse"]))
 
@@ -957,8 +1147,11 @@ def _load_tickers_for_run(args: argparse.Namespace) -> list[str]:
 
 
 def _run_experiment_cmd(args: argparse.Namespace) -> int:
-    if args.method in {"rlm", "sketch_rlm"} and sm is None:
-        raise RuntimeError("statsmodels is required for methods rlm/sketch_rlm. Install statsmodels and retry.")
+    normalized_method = _normalize_method_name(str(args.method))
+    if normalized_method == "rlm" and sm is None:
+        raise RuntimeError("statsmodels is required for method rlm. Install statsmodels and retry.")
+    if normalized_method == "m_sketch_huber" and scipy_optimize is None:
+        raise RuntimeError("scipy is required for method m_sketch_huber. Install scipy and retry.")
 
     factors = load_ff3_factors(Path(args.factors).resolve())
     tickers = _load_tickers_for_run(args)
@@ -992,7 +1185,9 @@ def _run_experiment_cmd(args: argparse.Namespace) -> int:
 
 def _run_all_cmd(args: argparse.Namespace) -> int:
     if sm is None:
-        raise RuntimeError("statsmodels is required for run-all (rlm/sketch_rlm). Install statsmodels and retry.")
+        raise RuntimeError("statsmodels is required for run-all (rlm baseline). Install statsmodels and retry.")
+    if scipy_optimize is None:
+        raise RuntimeError("scipy is required for run-all (m_sketch_huber). Install scipy and retry.")
 
     factors = load_ff3_factors(Path(args.factors).resolve())
     tickers = _load_tickers_for_run(args)
@@ -1061,18 +1256,18 @@ def _run_all_cmd(args: argparse.Namespace) -> int:
             tickers=tickers,
             prices=prices,
             factors=factors,
-            method="sketch_rlm",
+            method="m_sketch_huber",
             rho=float(rho),
             out_dir=out_dir,
             seed=int(args.seed),
             resume=bool(args.resume),
         )
-        result_path = out_dir / _method_id("sketch_rlm", float(rho)) / "results.csv"
+        result_path = out_dir / _method_id("m_sketch_huber", float(rho)) / "results.csv"
         results_df = pd.read_csv(result_path) if result_path.exists() else pd.DataFrame()
         summary_rows.append(
             compute_summary(
                 results=results_df,
-                method="sketch_rlm",
+                method="m_sketch_huber",
                 rho=float(rho),
                 ols_total_seconds=ols_total,
                 rlm_total_seconds=rlm_total,
@@ -1135,8 +1330,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.set_defaults(func=_build_universe)
 
     e = sub.add_parser("run-experiment", help="Run one method on selected tickers.")
-    e.add_argument("--method", required=True, choices=["ols", "rlm", "sketch_rlm"])
-    e.add_argument("--rho", type=float, default=0.2, help="Sketch ratio for sketch_rlm.")
+    e.add_argument("--method", required=True, choices=["ols", "rlm", "m_sketch_huber", "sketch_rlm"])
+    e.add_argument("--rho", type=float, default=0.2, help="Sketch compression ratio for M-sketch methods.")
     e.add_argument(
         "--factors",
         default=str(Path(__file__).resolve().parent / "data" / "french_fama.csv"),
@@ -1171,7 +1366,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     e.set_defaults(func=_run_experiment_cmd)
 
-    a = sub.add_parser("run-all", help="Run OLS, RLM and sketch_rho groups, then aggregate.")
+    a = sub.add_parser("run-all", help="Run OLS, RLM and M-sketch groups, then aggregate.")
     a.add_argument(
         "--factors",
         default=str(Path(__file__).resolve().parent / "data" / "french_fama.csv"),

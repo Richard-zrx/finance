@@ -11,6 +11,10 @@ import ff3_pipeline as fp
 
 
 class TestFF3Pipeline(unittest.TestCase):
+    def test_normalize_method_name_alias(self) -> None:
+        self.assertEqual(fp._normalize_method_name("sketch_rlm"), "m_sketch_huber")
+        self.assertEqual(fp._normalize_method_name("m_sketch_huber"), "m_sketch_huber")
+
     def test_split_time_ordered_80_20(self) -> None:
         idx = pd.date_range("2020-01-01", periods=10, freq="D")
         df = pd.DataFrame({"x": np.arange(10)}, index=idx)
@@ -54,12 +58,65 @@ class TestFF3Pipeline(unittest.TestCase):
         self.assertAlmostEqual(s.speedup_vs_ols, 2.0)
         self.assertAlmostEqual(s.speedup_vs_rlm, 2.5)
 
+    def test_build_m_sketch_is_reproducible(self) -> None:
+        X = np.column_stack([np.ones(20), np.linspace(-1.0, 1.0, 20)])
+        y = np.linspace(0.0, 2.0, 20)
+        init = np.array([0.1, 0.2])
+        cfg = fp._resolve_m_sketch_config(n_train=20, rho=0.3, X=X, y=y, init_params=init)
+        s1 = fp._build_m_sketch(n_train=20, config=cfg, seed=7, ticker="AAPL")
+        s2 = fp._build_m_sketch(n_train=20, config=cfg, seed=7, ticker="AAPL")
+        np.testing.assert_array_equal(s1.levels, s2.levels)
+        np.testing.assert_array_equal(s1.buckets, s2.buckets)
+        np.testing.assert_array_equal(s1.signs, s2.signs)
+
+    def test_apply_m_sketch_aggregates_rows(self) -> None:
+        config = fp.MSketchConfig(
+            rho=0.5,
+            target_rows=4,
+            branching_b=2,
+            levels=2,
+            buckets_per_level=2,
+            beta=1.0,
+            huber_tau=1.0,
+            repetitions=1,
+        )
+        mapping = fp.MSketchMapping(
+            config=config,
+            levels=np.array([0, 0, 1], dtype=int),
+            buckets=np.array([0, 1, 0], dtype=int),
+            signs=np.array([1.0, -1.0, 1.0], dtype=float),
+        )
+        X = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], dtype=float)
+        y = np.array([1.0, 2.0, 3.0], dtype=float)
+        sketch_X, sketch_y, sketch_w = fp._apply_m_sketch(X, y, mapping)
+        np.testing.assert_allclose(
+            sketch_X,
+            np.array([[1.0, 0.0], [0.0, -1.0], [1.0, 1.0]], dtype=float),
+        )
+        np.testing.assert_allclose(sketch_y, np.array([1.0, -2.0, 3.0], dtype=float))
+        np.testing.assert_allclose(sketch_w, np.array([1.0, 1.0, 2.0], dtype=float))
+
+    def test_fit_m_sketch_huber_params_returns_finite_vector(self) -> None:
+        if fp.scipy_optimize is None:
+            self.skipTest("scipy not available")
+
+        rng = np.random.default_rng(123)
+        n = 60
+        X_raw = rng.normal(size=(n, 3))
+        X = np.column_stack([np.ones(n), X_raw])
+        beta = np.array([0.25, 1.2, -0.5, 0.8], dtype=float)
+        y = X @ beta + rng.normal(scale=0.05, size=n)
+        y[5] += 3.0  # include one outlier so the Huber objective is exercised
+        params = fp._fit_m_sketch_huber_params(X, y, rho=0.3, seed=11, ticker="MSFT")
+        self.assertEqual(params.shape, (4,))
+        self.assertTrue(np.all(np.isfinite(params)))
+
     def test_prepare_summary_for_plot_order(self) -> None:
         df = pd.DataFrame(
             [
-                {"method": "sketch_rlm", "rho": 0.3},
+                {"method": "m_sketch_huber", "rho": 0.3},
                 {"method": "rlm", "rho": 0.0},
-                {"method": "sketch_rlm", "rho": 0.1},
+                {"method": "m_sketch_huber", "rho": 0.1},
                 {"method": "ols", "rho": 0.0},
             ]
         )
@@ -67,7 +124,7 @@ class TestFF3Pipeline(unittest.TestCase):
         pairs = list(zip(out["method"].tolist(), out["rho"].tolist()))
         self.assertEqual(
             pairs,
-            [("ols", 0.0), ("rlm", 0.0), ("sketch_rlm", 0.1), ("sketch_rlm", 0.3)],
+            [("ols", 0.0), ("rlm", 0.0), ("m_sketch_huber", 0.1), ("m_sketch_huber", 0.3)],
         )
 
     def test_compute_zoom_limits_with_min_padding(self) -> None:
